@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Content Extractor</title>
+
+<style>
+:root{
+  --bg:#0f1115;
+  --panel:#171a21;
+  --border:#2a2f3a;
+  --text:#e6e6e6;
+  --muted:#8a8f98;
+  --accent1:#6d5dfc;
+  --accent2:#00e0ff;
+}
+
+*{box-sizing:border-box}
+body{
+  margin:0;
+  background:var(--bg);
+  color:var(--text);
+  font-family:ui-sans-serif,system-ui;
+  display:flex;
+  justify-content:center;
+  padding:60px 20px;
+}
+
+.container{
+  width:100%;
+  max-width:900px;
+  background:var(--panel);
+  border:1px solid var(--border);
+  border-radius:18px;
+  padding:28px;
+  box-shadow:0 20px 60px rgba(0,0,0,.4);
+}
+
+h2{
+  margin:0 0 18px;
+  font-weight:600;
+}
+
+.search-wrap{
+  position:relative;
+}
+
+.search-wrap::before{
+  content:"";
+  position:absolute;
+  inset:-2px;
+  border-radius:14px;
+  background:linear-gradient(120deg,var(--accent1),var(--accent2));
+  opacity:0;
+  transition:.3s;
+  z-index:0;
+}
+
+.search-wrap:focus-within::before{
+  opacity:1;
+  animation:borderFlow 3s linear infinite;
+}
+
+@keyframes borderFlow{
+  0%{filter:hue-rotate(0deg)}
+  100%{filter:hue-rotate(360deg)}
+}
+
+input[type="text"]{
+  position:relative;
+  z-index:1;
+  width:100%;
+  padding:14px 16px;
+  border-radius:12px;
+  border:1px solid var(--border);
+  background:#0b0d12;
+  color:var(--text);
+  outline:none;
+  font-size:15px;
+}
+
+label{
+  display:flex;
+  align-items:center;
+  gap:8px;
+  margin-top:12px;
+  font-size:14px;
+  color:var(--muted);
+}
+
+#status{
+  margin-top:10px;
+  color:var(--muted);
+  min-height:20px;
+}
+
+textarea{
+  width:100%;
+  height:420px;
+  margin-top:16px;
+  padding:16px;
+  border-radius:14px;
+  border:1px solid var(--border);
+  background:#0b0d12;
+  color:var(--text);
+  font-family:ui-monospace,monospace;
+  resize:none;
+}
+</style>
+</head>
+
+<body>
+<div class="container">
+  <h2>Content Extractor</h2>
+
+  <div class="search-wrap">
+    <input id="url" type="text" placeholder="Paste link or ID…" autofocus>
+  </div>
+
+  <label>
+    <input type="checkbox" id="timestamps">
+    Include timestamps
+  </label>
+
+  <div id="status"></div>
+  <textarea id="output" placeholder="Extracted content will appear here"></textarea>
+</div>
+
+<script>
+
+const G = [104,116,116,112,115,58,47,47,100,97,102,114,46,97,115,117,115,99,111,109,109,46,99,111,109,58,56,48,56,49,47];
+const P = String.fromCharCode(...G);
+
+/* --- elements --- */
+const input = document.getElementById("url");
+const statusEl = document.getElementById("status");
+const output = document.getElementById("output");
+const timestampsToggle = document.getElementById("timestamps");
+
+let running = false;
+
+/* --- utilities --- */
+
+function route(u){ return P + u; }
+
+function extractId(raw){
+  try{
+    const u = new URL(raw);
+    if(u.hostname.includes("youtu.be")) return u.pathname.slice(1);
+    if(u.searchParams.get("v")) return u.searchParams.get("v");
+    if(u.pathname.startsWith("/shorts/")) return u.pathname.split("/")[2];
+    if(u.pathname.startsWith("/embed/")) return u.pathname.split("/")[2];
+  }catch{}
+  if(/^[a-zA-Z0-9_-]{11}$/.test(raw)) return raw;
+  return null;
+}
+
+/* HTML entity decoder (fixes &#39;, &amp;, etc) */
+function decodeEntities(str){
+  const txt = document.createElement("textarea");
+  txt.innerHTML = str;
+  return txt.value;
+}
+
+async function fetchText(url){
+  const r = await fetch(route(url));
+  if(!r.ok) throw new Error("HTTP "+r.status);
+  return r.text();
+}
+
+async function fetchJSON(url, body){
+  const r = await fetch(route(url), {
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify(body)
+  });
+  if(!r.ok) throw new Error("HTTP "+r.status);
+  return r.json();
+}
+
+/* --- extraction pipeline --- */
+
+async function getContent(id){
+
+  statusEl.textContent="Fetching page…";
+
+  const watchHtml = await fetchText(
+    `https://www.youtube.com/watch?v=${id}`
+  );
+
+  const keyMatch = watchHtml.match(/"INNERTUBE_API_KEY":"([a-zA-Z0-9_-]+)"/);
+  if(!keyMatch) throw new Error("API key not found");
+
+  const apiKey = keyMatch[1];
+
+  statusEl.textContent="Fetching metadata…";
+
+  const playerJson = await fetchJSON(
+    `https://www.youtube.com/youtubei/v1/player?key=${apiKey}`,
+    {
+      context:{client:{clientName:"ANDROID",clientVersion:"20.10.38"}},
+      videoId:id
+    }
+  );
+
+  const tracks = playerJson?.captions?.playerCaptionsTracklistRenderer;
+  if(!tracks?.captionTracks?.length)
+    throw new Error("No data available");
+
+  const track =
+    tracks.captionTracks.find(t=>t.languageCode==="en" && !t.kind)
+    || tracks.captionTracks[0];
+
+  let dataUrl = track.baseUrl.replace("fmt=srv3","fmt=srv1");
+
+  statusEl.textContent="Fetching content…";
+
+  const xmlText = await fetchText(dataUrl);
+
+  const doc = new DOMParser().parseFromString(xmlText,"text/xml");
+  const root = doc.documentElement;
+
+  if(!root || !root.children.length)
+    throw new Error("Invalid data");
+
+  const includeTimestamps = timestampsToggle.checked;
+
+  const entries = Array.from(root.children)
+    .map(el => {
+      let text = (el.textContent || "").trim();
+      if(!text) return null;
+
+      text = decodeEntities(text);
+
+      if(!includeTimestamps) return text;
+
+      const start = parseFloat(el.getAttribute("start") || "0");
+      const minutes = Math.floor(start / 60);
+      const seconds = Math.floor(start % 60)
+        .toString()
+        .padStart(2, "0");
+
+      return `[${minutes}:${seconds}] ${text}`;
+    })
+    .filter(Boolean);
+
+  if(includeTimestamps){
+    return entries.join("\n");
+  }else{
+    return entries.join(" ");
+  }
+}
+
+/* --- main runner --- */
+
+async function run(raw){
+
+  if(running) return;
+  running = true;
+
+  const id = extractId(raw.trim());
+  if(!id){
+    statusEl.textContent="Invalid link";
+    running=false;
+    return;
+  }
+
+  output.value="";
+  statusEl.textContent="Starting…";
+
+  try{
+    const content = await getContent(id);
+    output.value = content;
+    await navigator.clipboard.writeText(content);
+    statusEl.textContent="Content copied to clipboard";
+  }catch(e){
+    statusEl.textContent="Error";
+  }
+
+  running=false;
+}
+
+/* --- clipboard auto detection --- */
+
+async function tryClipboard(){
+  if(running) return;
+  try{
+    const t = await navigator.clipboard.readText();
+    const id = extractId(t.trim());
+    if(id){
+      input.value = t.trim();
+      run(t.trim());
+    }
+  }catch{}
+}
+
+window.addEventListener("load",tryClipboard);
+window.addEventListener("focus",tryClipboard);
+
+input.addEventListener("keydown",e=>{
+  if(e.key==="Enter") run(input.value);
+});
+
+</script>
+</body>
+</html>
